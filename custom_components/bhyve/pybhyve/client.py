@@ -400,7 +400,7 @@ class BHyveClient:
           - ``station``: the zone station number/ID
           - ``run_time``: minutes to water that zone
         """
-        now = datetime.datetime.now()  # noqa: DTZ005
+        now = datetime.datetime.now(datetime.UTC)
         iso_time = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         payload: dict[str, Any] = {
             "event": "change_mode",

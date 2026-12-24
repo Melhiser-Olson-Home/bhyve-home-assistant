@@ -20,6 +20,7 @@ from homeassistant.components.valve import (
 from homeassistant.components.valve.const import DOMAIN as VALVE_DOMAIN
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import CALLBACK_TYPE, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt
@@ -299,6 +300,7 @@ async def async_setup_entry(  # noqa: PLR0915
             # Map device_id → list of {station, run_time} and the client to use.
             device_stations: dict[str, list[dict]] = {}
             device_clients: dict[str, Any] = {}
+            device_names: dict[str, str] = {}
 
             for station_entry in stations_data:
                 entity_id: str = station_entry[ATTR_ENTITY_ID]
@@ -317,6 +319,7 @@ async def async_setup_entry(  # noqa: PLR0915
                 if device_id not in device_stations:
                     device_stations[device_id] = []
                     device_clients[device_id] = entity.coordinator.client
+                    device_names[device_id] = entity._device_name  # noqa: SLF001
 
                 device_stations[device_id].append(
                     {"station": zone_id, "run_time": minutes}
@@ -330,20 +333,29 @@ async def async_setup_entry(  # noqa: PLR0915
                 return
 
             # Fire one change_mode per device (in parallel when multiple devices).
+            # Every device is attempted before a failure is raised.
             async def _send(dev_id: str) -> None:
                 try:
                     await device_clients[dev_id].send_multi_station_watering(
                         dev_id, device_stations[dev_id]
                     )
                 except BHyveError as err:
-                    _LOGGER.warning(
-                        "Failed to send %s for device %s: %s",
-                        SERVICE_START_MULTI_ZONE,
-                        dev_id,
-                        err,
-                    )
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="command_failed",
+                        translation_placeholders={
+                            "device": device_names[dev_id],
+                            "error": str(err),
+                        },
+                    ) from err
 
-            await asyncio.gather(*[_send(dev_id) for dev_id in device_stations])
+            results = await asyncio.gather(
+                *[_send(dev_id) for dev_id in device_stations],
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
         hass.services.async_register(
             DOMAIN,
