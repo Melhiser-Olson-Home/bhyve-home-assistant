@@ -2,9 +2,12 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
 from custom_components.bhyve.coordinator import BHyveDataUpdateCoordinator
+from custom_components.bhyve.pybhyve.errors import WebsocketError
 from custom_components.bhyve.pybhyve.typings import BHyveDevice
 from custom_components.bhyve.select import SELECT_TYPES, BHyveSelectEntity
 
@@ -125,9 +128,10 @@ async def test_select_option_auto(
 async def test_select_current_option_from_websocket_event(
     mock_sprinkler_device: BHyveDevice,
 ) -> None:
-    """Test current_option reads 'mode' field set by websocket events."""
+    """current_option reads run_mode, which change_mode events now update."""
     device_data = dict(mock_sprinkler_device)
-    device_data["status"] = {"run_mode": "auto", "mode": "off"}
+    # A stray 'mode' left in status by the old change_mode merge is ignored.
+    device_data["status"] = {"run_mode": "off", "mode": "auto"}
     device = BHyveDevice(device_data)
 
     coordinator = create_mock_coordinator(
@@ -142,7 +146,6 @@ async def test_select_current_option_from_websocket_event(
 
     entity = BHyveSelectEntity(coordinator, device, SELECT_TYPES[0])
 
-    # 'mode' (from websocket event) takes precedence over 'run_mode'
     assert entity.current_option == "off"
 
 
@@ -167,3 +170,23 @@ async def test_select_current_option_missing_status(
     entity = BHyveSelectEntity(coordinator, device_no_status, SELECT_TYPES[0])
 
     assert entity.current_option is None
+
+
+async def test_select_option_send_failure(
+    mock_sprinkler_device: BHyveDevice,
+) -> None:
+    """A mode change that could not be sent is reported to the user."""
+    coordinator = create_mock_coordinator(
+        {
+            "test-device-123": {
+                "device": mock_sprinkler_device,
+                "history": [],
+                "landscapes": {},
+            }
+        }
+    )
+    coordinator.client.send_message.side_effect = WebsocketError("closed")
+    entity = BHyveSelectEntity(coordinator, mock_sprinkler_device, SELECT_TYPES[0])
+
+    with pytest.raises(HomeAssistantError):
+        await entity.async_select_option("off")

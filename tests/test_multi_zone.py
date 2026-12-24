@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import time
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import voluptuous as vol
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.bhyve.const import CONF_DEVICES, DOMAIN
 from custom_components.bhyve.pybhyve.client import BHyveClient
@@ -18,7 +21,7 @@ from custom_components.bhyve.valve import SERVICE_START_MULTI_ZONE
 
 if TYPE_CHECKING:
     from asyncio import AbstractEventLoop
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from homeassistant.core import HomeAssistant
 
@@ -220,9 +223,9 @@ async def test_nothing_sent_when_no_valid_zones(
 
 
 async def test_failure_on_one_device_does_not_block_others(
-    hass: HomeAssistant, client: FakeClient, caplog: pytest.LogCaptureFixture
+    hass: HomeAssistant, client: FakeClient
 ) -> None:
-    """A BHyveError for one device is logged; the other device still runs."""
+    """A BHyveError for one device is raised after the other device still runs."""
 
     async def fail_for_a(device_id: str, _stations: list[dict]) -> None:
         if device_id == "device-a":
@@ -231,17 +234,20 @@ async def test_failure_on_one_device_does_not_block_others(
 
     client.send_multi_station_watering.side_effect = fail_for_a
 
-    await call_service(
-        hass,
-        [
-            {"entity_id": valve_id(hass, SPRINKLER_A, "1"), "minutes": 5},
-            {"entity_id": valve_id(hass, SPRINKLER_B, "1"), "minutes": 5},
-        ],
-    )
+    stations = [
+        {"entity_id": valve_id(hass, SPRINKLER_A, "1"), "minutes": 5},
+        {"entity_id": valve_id(hass, SPRINKLER_B, "1"), "minutes": 5},
+    ]
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await call_service(hass, stations)
 
     sent_to = {c.args[0] for c in client.send_multi_station_watering.await_args_list}
     assert sent_to == {"device-a", "device-b"}
-    assert "Failed to send start_multi_zone for device device-a" in caplog.text
+    assert exc_info.value.translation_key == "command_failed"
+    assert exc_info.value.translation_placeholders == {
+        "device": "Sprinkler device-a",
+        "error": "socket closed",
+    }
 
 
 @pytest.mark.parametrize(
@@ -283,3 +289,26 @@ async def test_client_sends_change_mode_payload() -> None:
             "stations": stations,
         }
     )
+
+
+@pytest.fixture
+def denver_host_clock(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Run with a host clock that is not on UTC."""
+    with monkeypatch.context() as patched:
+        patched.setenv("TZ", "America/Denver")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+@pytest.mark.usefixtures("denver_host_clock")
+async def test_client_timestamp_is_utc() -> None:
+    """The timestamp is real UTC, not local time labelled as UTC."""
+    bhyve = BHyveClient("user", "pass", MagicMock())
+    bhyve.send_message = AsyncMock()
+
+    await bhyve.send_multi_station_watering("device-a", [])
+
+    sent = bhyve.send_message.await_args.args[0]["timestamp"]
+    age = datetime.now(UTC) - datetime.fromisoformat(sent)
+    assert abs(age) < timedelta(minutes=1)

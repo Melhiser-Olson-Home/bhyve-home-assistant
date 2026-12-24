@@ -20,16 +20,21 @@ from homeassistant.components.valve import (
 from homeassistant.components.valve.const import DOMAIN as VALVE_DOMAIN
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import CALLBACK_TYPE, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt
 
 from custom_components.bhyve.pybhyve.typings import BHyveZoneLandscape
 
-from . import BHyveCoordinatorEntity
+from . import BHyveCoordinatorEntity, async_run_each, bhyve_command
 from .const import DEVICE_SPRINKLER, DOMAIN, EVENT_CHANGE_MODE
 from .pybhyve.errors import BHyveError
-from .util import next_watering_time, orbit_time_to_local_time
+from .util import (
+    next_watering_time,
+    orbit_time_to_local_time,
+    orbit_timestamp_now,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -241,6 +246,7 @@ async def async_setup_entry(  # noqa: PLR0915
         valve_component = hass.data.get(VALVE_DOMAIN)
         switch_component = hass.data.get(SWITCH_DOMAIN)
 
+        entities = []
         for entity_id in entity_ids:
             entity = None
             if valve_component is not None:
@@ -257,7 +263,11 @@ async def async_setup_entry(  # noqa: PLR0915
                     entity_id,
                 )
                 continue
-            await getattr(entity, method_name)(**params)
+            entities.append(entity)
+
+        await async_run_each(
+            getattr(entity, method_name)(**params) for entity in entities
+        )
 
     for service, details in SERVICE_TO_METHOD.items():
         schema = details["schema"]
@@ -290,6 +300,7 @@ async def async_setup_entry(  # noqa: PLR0915
             # Map device_id → list of {station, run_time} and the client to use.
             device_stations: dict[str, list[dict]] = {}
             device_clients: dict[str, Any] = {}
+            device_names: dict[str, str] = {}
 
             for station_entry in stations_data:
                 entity_id: str = station_entry[ATTR_ENTITY_ID]
@@ -308,6 +319,7 @@ async def async_setup_entry(  # noqa: PLR0915
                 if device_id not in device_stations:
                     device_stations[device_id] = []
                     device_clients[device_id] = entity.coordinator.client
+                    device_names[device_id] = entity._device_name  # noqa: SLF001
 
                 device_stations[device_id].append(
                     {"station": zone_id, "run_time": minutes}
@@ -321,20 +333,29 @@ async def async_setup_entry(  # noqa: PLR0915
                 return
 
             # Fire one change_mode per device (in parallel when multiple devices).
+            # Every device is attempted before a failure is raised.
             async def _send(dev_id: str) -> None:
                 try:
                     await device_clients[dev_id].send_multi_station_watering(
                         dev_id, device_stations[dev_id]
                     )
                 except BHyveError as err:
-                    _LOGGER.warning(
-                        "Failed to send %s for device %s: %s",
-                        SERVICE_START_MULTI_ZONE,
-                        dev_id,
-                        err,
-                    )
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key="command_failed",
+                        translation_placeholders={
+                            "device": device_names[dev_id],
+                            "error": str(err),
+                        },
+                    ) from err
 
-            await asyncio.gather(*[_send(dev_id) for dev_id in device_stations])
+            results = await asyncio.gather(
+                *[_send(dev_id) for dev_id in device_stations],
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
         hass.services.async_register(
             DOMAIN,
@@ -574,38 +595,24 @@ class BHyveZoneValve(BHyveCoordinatorEntity, ValveEntity):
 
     async def _send_station_message(self, station_payload: Any) -> None:
         """Send a station control message via WebSocket."""
-        try:
-            now = datetime.datetime.now()  # noqa: DTZ005
-            iso_time = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = {
+            "event": EVENT_CHANGE_MODE,
+            "mode": "manual",
+            "device_id": self._device_id,
+            "timestamp": orbit_timestamp_now(),
+            "stations": station_payload,
+        }
+        _LOGGER.debug("Sending message %s", payload)
+        await self.coordinator.client.send_message(payload)
+        # Coordinator updates via WebSocket event
 
-            payload = {
-                "event": EVENT_CHANGE_MODE,
-                "mode": "manual",
-                "device_id": self._device_id,
-                "timestamp": iso_time,
-                "stations": station_payload,
-            }
-            _LOGGER.debug("Sending message %s", payload)
-            await self.coordinator.client.send_message(payload)
-            # Coordinator updates via WebSocket event
-
-        except BHyveError as err:
-            _LOGGER.warning("Failed to send to BHyve websocket message %s", err)
-            raise
-
+    @bhyve_command
     async def set_smart_watering_soil_moisture(self, percentage: float) -> None:
         """Set the soil moisture percentage for the zone."""
         if self._smart_watering_enabled:
-            landscape = None
-            try:
-                landscape = await self.coordinator.client.get_landscape(
-                    self._device_id, self._zone_id
-                )
-
-            except BHyveError as err:
-                _LOGGER.warning(
-                    "Unable to retreive current soil data for %s: %s", self.name, err
-                )
+            landscape = await self.coordinator.client.get_landscape(
+                self._device_id, self._zone_id
+            )
 
             if landscape is not None:
                 _LOGGER.debug("Landscape data %s", landscape)
@@ -639,25 +646,21 @@ class BHyveZoneValve(BHyveCoordinatorEntity, ValveEntity):
                 landscape_update["id"] = landscape["id"]
                 landscape_update["station"] = self._zone_id
 
-                try:
-                    _LOGGER.debug("Landscape update %s", landscape_update)
-                    await self.coordinator.client.update_landscape(landscape_update)
-
-                except BHyveError as err:
-                    _LOGGER.warning(
-                        "Unable to set soil moisture level for %s: %s", self.name, err
-                    )
+                _LOGGER.debug("Landscape update %s", landscape_update)
+                await self.coordinator.client.update_landscape(landscape_update)
         else:
             _LOGGER.info(
                 "Zone %s isn't smart watering enabled, cannot set soil moisture.",
                 self._zone_name,
             )
 
+    @bhyve_command
     async def start_watering(self, minutes: float) -> None:
         """Open the valve and starts watering."""
         station_payload = [{"station": self._zone_id, "run_time": minutes}]
         await self._send_optimistic_station_message(station_payload, is_closed=False)
 
+    @bhyve_command
     async def stop_watering(self) -> None:
         """Close the valve and stops watering."""
         station_payload = []
@@ -715,14 +718,17 @@ class BHyveZoneValve(BHyveCoordinatorEntity, ValveEntity):
         self._clear_optimistic_is_closed()
         await super().async_will_remove_from_hass()
 
+    @bhyve_command
     async def enable_rain_delay(self, hours: int = 24) -> None:
         """Enable rain delay for the device."""
         await self.coordinator.client.set_rain_delay(self._device_id, hours)
 
+    @bhyve_command
     async def disable_rain_delay(self) -> None:
         """Disable rain delay for the device."""
         await self.coordinator.client.set_rain_delay(self._device_id, 0)
 
+    @bhyve_command
     async def set_manual_preset_runtime(self, minutes: int) -> None:
         """Set the default watering runtime for the device."""
         await self.coordinator.client.set_manual_preset_runtime(
