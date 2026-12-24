@@ -11,6 +11,7 @@ import aiohttp
 from aiohttp import ClientWebSocketResponse, WSMsgType
 
 from .const import WEB_HOST
+from .errors import WebsocketError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +26,12 @@ STATE_STOPPED = "stopped"
 
 RECONNECT_DELAY = 5
 MAX_RECONNECT_DELAY = 300
+
+# Protocol-level ping interval, in seconds. aiohttp closes the connection when
+# no pong arrives within half of it, so a connection that silently died is
+# noticed and reconnected. The app-level {"event": "ping"} keeps the session
+# alive but nothing checks for a reply, so it cannot detect a dead connection.
+WS_HEARTBEAT = 30
 
 HTTP_SERVER_ERROR_MIN = 500
 HTTP_SERVER_ERROR_MAX = 600
@@ -48,7 +55,8 @@ class OrbitWebsocket:
         async_callback: Callable,
     ) -> None:
         """Create resources for websocket communication."""
-        self._token: str = token
+        # Public so the client can hand over a refreshed session token.
+        self.token: str = token
         self._loop = loop
         self._session: aiohttp.ClientSession = session
         self._url: str = url
@@ -90,11 +98,13 @@ class OrbitWebsocket:
         if self._ws is not None and not self._ws.closed:
             try:
                 await self._ws.send_str(json.dumps({"event": "ping"}))
-                self._reset_heartbeat()
             except ConnectionResetError:
                 _LOGGER.debug("Connection reset while sending ping")
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Error sending ping: %s", err)
+            # Keep pinging while the connection is open, even after a failed send.
+            if not self._ws.closed:
+                self._reset_heartbeat()
 
     @property
     def state(self) -> str:
@@ -125,13 +135,14 @@ class OrbitWebsocket:
                     self._url,
                     origin=WEB_HOST,
                     headers={"User-Agent": _USER_AGENT},
+                    heartbeat=WS_HEARTBEAT,
                 ) as self._ws:
                     _LOGGER.info("Authenticating websocket")
                     await self._ws.send_str(
                         json.dumps(
                             {
                                 "event": "app_connection",
-                                "orbit_session_token": self._token,
+                                "orbit_session_token": self.token,
                             }
                         )
                     )
@@ -150,9 +161,13 @@ class OrbitWebsocket:
                             break
 
                         msg = await self._ws.receive()
-                        self._reset_heartbeat()
 
+                        # aiohttp answers protocol pings itself (autoping), so
+                        # receive() never returns them.
                         if msg.type == WSMsgType.TEXT:
+                            # Only traffic postpones the keepalive. Re-arming it on
+                            # a close or error left a timer behind after stop().
+                            self._reset_heartbeat()
                             data = json.loads(msg.data)
                             log_data = data
                             if (
@@ -174,9 +189,6 @@ class OrbitWebsocket:
                             # discard when finished so it can be garbage collected
                             background_tasks.add(task)
                             task.add_done_callback(background_tasks.discard)
-
-                        elif msg.type == WSMsgType.PING:
-                            await self._ws.pong()
 
                         elif msg.type == WSMsgType.CLOSE:
                             _LOGGER.debug("Websocket received CLOSE message, ignoring")
@@ -267,10 +279,17 @@ class OrbitWebsocket:
             _LOGGER.info("Ignoring websocket retry; state: %s", self.state)
 
     async def send(self, payload: Any) -> None:
-        """Send a websocket message."""
-        if self._ws is not None and not self._ws.closed:
+        """
+        Send a websocket message.
+
+        Raises WebsocketError when the message could not be sent, so callers
+        do not report a command as sent when it was dropped.
+        """
+        if self._ws is None or self._ws.closed:
+            msg = f"Websocket is not connected (state: {self.state})"
+            raise WebsocketError(msg)
+        try:
             await self._ws.send_str(json.dumps(payload))
-        else:
-            _LOGGER.warning(
-                "Tried to send message whilst websocket closed; state: %s", self.state
-            )
+        except (aiohttp.ClientError, ConnectionError) as err:
+            msg = f"Error sending websocket message: {err}"
+            raise WebsocketError(msg) from err
