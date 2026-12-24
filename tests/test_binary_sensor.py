@@ -925,8 +925,8 @@ class TestBridgeViaDevice:
         with patch("custom_components.bhyve.VIA_DEVICE_ID_SUPPORTED", new=True):
             sensor = self._flood_sensor(coordinator, "devices-1")
 
-        assert sensor.device_info["via_device_id"] == "registry-id-abc"
-        assert "via_device" not in sensor.device_info
+        assert sensor.device_info.via_device_id == "registry-id-abc"
+        assert "via_device" not in sensor.device_info.as_dict()
 
     async def test_child_device_links_by_identifier_on_old_ha(self) -> None:
         """Before HA 2026.8 the link uses the deprecated via_device identifier."""
@@ -937,8 +937,8 @@ class TestBridgeViaDevice:
         with patch("custom_components.bhyve.VIA_DEVICE_ID_SUPPORTED", new=False):
             sensor = self._flood_sensor(coordinator, "devices-1")
 
-        assert sensor.device_info["via_device"] == ("bhyve", "bridge-id-123")
-        assert "via_device_id" not in sensor.device_info
+        assert sensor.device_info.via_device == ("bhyve", "bridge-id-123")
+        assert "via_device_id" not in sensor.device_info.as_dict()
 
     async def test_child_device_with_unregistered_bridge_has_no_link(self) -> None:
         """No link is set when the bridge is missing from the registry."""
@@ -949,8 +949,8 @@ class TestBridgeViaDevice:
         with patch("custom_components.bhyve.VIA_DEVICE_ID_SUPPORTED", new=True):
             sensor = self._flood_sensor(coordinator, "devices-1")
 
-        assert "via_device_id" not in sensor.device_info
-        assert "via_device" not in sensor.device_info
+        assert "via_device_id" not in sensor.device_info.as_dict()
+        assert "via_device" not in sensor.device_info.as_dict()
 
     async def test_bridge_device_has_no_via_device(self) -> None:
         """A bridge device does not link to itself."""
@@ -981,8 +981,8 @@ class TestBridgeViaDevice:
             coordinator=coordinator, device=bridge_device, description=description
         )
 
-        assert "via_device" not in sensor.device_info
-        assert "via_device_id" not in sensor.device_info
+        assert "via_device" not in sensor.device_info.as_dict()
+        assert "via_device_id" not in sensor.device_info.as_dict()
 
     async def test_child_device_without_gateway_has_no_via_device(self) -> None:
         """A device without a gateway topic has no link."""
@@ -990,5 +990,5 @@ class TestBridgeViaDevice:
 
         sensor = self._flood_sensor(coordinator, None)
 
-        assert "via_device" not in sensor.device_info
-        assert "via_device_id" not in sensor.device_info
+        assert "via_device" not in sensor.device_info.as_dict()
+        assert "via_device_id" not in sensor.device_info.as_dict()

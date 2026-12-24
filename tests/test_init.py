@@ -91,6 +91,8 @@ async def test_setup_links_child_devices_to_bridge(
     assert bridge.via_device_id is None
     assert flood.via_device_id == bridge.id
     assert "deprecated `via_device`" not in caplog.text
+    # Home Assistant 2027.12 drops dict-style access to DeviceInfo
+    assert "device infos are dataclasses" not in caplog.text
 
 
 class FlakyClient(FakeClient):
