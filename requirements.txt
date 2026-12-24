@@ -1,16 +1,16 @@
 colorlog==6.12.0
-homeassistant==2026.11.0
+homeassistant==2026.12.3
 pip>=26.3
 ruff==0.16.5
 pre-commit
 
 # Keep the test harness matched to the Home Assistant version above.
-pytest-homeassistant==2026.11.0
+pytest-homeassistant==2026.12.3
 pytest-asyncio
 
 # Unpinned, this resolves to a version the test harness cannot patch. Match the
 # version in homeassistant/package_constraints.txt when bumping Home Assistant.
-habluetooth==7.1.2
+habluetooth==7.2.1
 
 # Pin pycares to avoid incompatibility with aiodns
 pycares<6.0.0
